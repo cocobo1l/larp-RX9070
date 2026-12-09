@@ -197,6 +197,27 @@ pub(crate) struct Queued {
     pieces: u32,
 }
 
+/// Whether the fed graphics heap is placed in `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM and
+/// written directly by the CPU (`LARP_HEAPFEED_GPU_UPLOAD=1`), bypassing the copy queue.
+/// Default off for opt-in A/B verification.
+pub(crate) fn gpu_upload_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = parse_bool_env(std::env::var("LARP_HEAPFEED_GPU_UPLOAD").ok().as_deref());
+        if on {
+            tracing::info!("the fed graphics heap: GPU_UPLOAD direct write enabled (LARP_HEAPFEED_GPU_UPLOAD=1)");
+        }
+        on
+    })
+}
+
+fn parse_bool_env(val: Option<&str>) -> bool {
+    matches!(
+        val.map(str::trim),
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    )
+}
+
 /// The card buffer and what it is of.
 struct Heap {
     /// Title memory `[start, end)`: the heap's title buffer.
@@ -204,7 +225,14 @@ struct Heap {
     end: usize,
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     shadow: Arc<Shadow>,
+    /// Mapped write-combined pointer into `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM when
+    /// `LARP_HEAPFEED_GPU_UPLOAD=1` is active; null on the Copy Queue path.
+    direct_ptr: *mut u8,
 }
+
+// SAFETY: `direct_ptr` points into `shadow`'s live mapped GPU_UPLOAD buffer and is
+// only written while holding `FEED`'s mutex.
+unsafe impl Send for Heap {}
 
 /// What the feed holds, under one lock: an announcement takes its bytes and
 /// queues its copy under it, so the copies are queued in the order the
@@ -436,7 +464,24 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        let direct_ptr = shadow.fed_direct_ptr().unwrap_or(std::ptr::null_mut());
+        if !direct_ptr.is_null() {
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut feed.model {
+                take(start, model.as_mut_ptr(), end - start);
+                // SAFETY: `direct_ptr` maps `end - start` bytes of live GPU_UPLOAD VRAM (write-only).
+                unsafe { std::ptr::copy_nonoverlapping(model.as_ptr(), direct_ptr, end - start) };
+            } else {
+                take(start, direct_ptr, end - start);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            take(start, direct_ptr, end - start);
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: flush WC buffers to PCIe/VRAM before GPU submissions read the fed heap.
+            unsafe {
+                std::arch::x86_64::_mm_sfence();
+            }
+        } else if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -461,17 +506,24 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone(), direct_ptr });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
-        tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
-        );
+        if !direct_ptr.is_null() {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in GPU_UPLOAD VRAM (LARP_HEAPFEED_GPU_UPLOAD=1), \
+                 written directly from title memory over ReBAR; bypassing the copy queue"
+            );
+        } else {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
+                 title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            );
+        }
         return true;
     }
 }
@@ -657,27 +709,60 @@ pub fn written(address: usize, len: usize, event: Event) {
             count(DROPPED + 1, len as u64);
             return;
         };
-        let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        let (start, from, to, direct_ptr) = (heap.start, at.max(heap.start), end.min(heap.end), heap.direct_ptr);
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
-                    Ok(()) => {
-                        kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
-                        #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
-                        }
+            if !direct_ptr.is_null() {
+                for (a, b) in pieces {
+                    let len = b - a;
+                    // SAFETY: `start <= a < b <= heap.end`, and `direct_ptr` maps the live GPU_UPLOAD
+                    // fed heap buffer (strictly write-only WC memory).
+                    let dst = unsafe { direct_ptr.add(a - start) };
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(model) = &mut feed.model {
+                        let beside = &mut model[a - start..b - start];
+                        take(a, beside.as_mut_ptr(), len);
+                        unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, len) };
+                    } else {
+                        take(a, dst, len);
                     }
-                    Err(want) => {
-                        wanted = Some((want, a));
-                        break;
+                    #[cfg(not(feature = "diagnostics"))]
+                    take(a, dst, len);
+                    kept += len;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, len as u64);
+                    #[cfg(feature = "diagnostics")]
+                    if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                        follow.stated(a, b, event, model, start);
+                    }
+                }
+                if kept > 0 {
+                    #[cfg(target_arch = "x86_64")]
+                    // SAFETY: flush WC writes to PCIe/VRAM before subsequent GPU submissions read them.
+                    unsafe {
+                        std::arch::x86_64::_mm_sfence();
+                    }
+                }
+            } else {
+                for (a, b) in pieces {
+                    match feed.queue(start, a, b, &mut made) {
+                        Ok(()) => {
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            // With the check: the differing runs this covers are stated.
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(a, b, event, model, start);
+                            }
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
                     }
                 }
             }

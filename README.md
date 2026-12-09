@@ -1,5 +1,13 @@
 # LarpCity (`larp`)
 
+> **⚠️ 个人硬件特化分支声明 / Personal Hardware Optimization Notice**
+>
+> 本分支（`rx9070-v1.3.0-opt`，基于上游 `release/amd-v1.3.0 @ 5abf5e3`）**仅针对作者个人硬件配置优化**：**Windows 11 · Intel i5-12600KF · 16 GB RAM · AMD Radeon RX 9070 16 GB（开启 ReBAR）**，未在其他显卡、驱动版本或系统环境下做兼容性测试，请按需自行评估（所有优化均带环境变量开关，设为 `0` 即可零编译回退）。
+>
+> **必读提醒**：游戏输出分辨率请务必与显示器/Windows 桌面分辨率对齐；如需超采样（如 1080p/1440p 屏跑 1440p/4K），请先在 AMD Adrenalin 开启 **VSR（Virtual Super Resolution）** 并切换桌面分辨率一致，避免 `#2445` 缩放开销与帧生成节拍失衡。
+>
+> 详细优化说明、环境变量开关与编译方法请见 **[RX9070-OPTIMIZATION.md](RX9070-OPTIMIZATION.md)**。
+
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)

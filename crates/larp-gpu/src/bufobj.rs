@@ -966,15 +966,20 @@ pub(crate) enum Sent {
 /// `object`'s bytes, `bytes` (read from title memory now), go up to its
 /// copy for `why` (counted; the check takes their hash).
 pub(crate) fn sent(object: &Object, why: Sent, bytes: &[u8]) {
+    sent_len(object, why, bytes.len() as u64);
+    #[cfg(feature = "diagnostics")]
+    check::sent(object, bytes);
+}
+
+/// Counts a buffer object upload by byte length alone without touching any
+/// write-combined memory slice.
+pub(crate) fn sent_len(object: &Object, why: Sent, len: u64) {
     let (n, b) = match why {
         Sent::First => (FIRST_USES, FIRST_BYTES),
         Sent::Close => (CLOSES, CLOSE_BYTES),
     };
     add(n, 1);
-    add(b, bytes.len() as u64);
-    #[cfg(feature = "diagnostics")]
-    check::sent(object, bytes);
-    #[cfg(not(feature = "diagnostics"))]
+    add(b, len);
     let _ = object;
 }
 

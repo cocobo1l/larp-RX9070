@@ -138,6 +138,35 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Direct CPU-visible VRAM mapping (`D3D12_HEAP_TYPE_GPU_UPLOAD`, write-only WC)
+    /// for lazily promoted hot buffer objects and non-readback taken buffers (`LARP_GPU_UPLOAD_BUFFERS`).
+    direct_upload: Option<DirectUpload>,
+    /// Remaining write closes to skip before retrying lazy `GPU_UPLOAD` promotion
+    /// after a `cardmem::may_place` denial (set to `PROMOTE_BACKOFF_WRITES`).
+    promote_backoff: std::sync::atomic::AtomicU32,
+    /// Direct CPU-visible VRAM mapping for the fed graphics heap (`LARP_HEAPFEED_GPU_UPLOAD=1`).
+    /// Write-only WC pointer; null when using the default Copy Queue path.
+    fed_direct: *mut u8,
+}
+
+/// Write-only CPU-visible VRAM mapping for a `D3D12_HEAP_TYPE_GPU_UPLOAD` buffer object
+/// or taken buffer. CPU reads through `ptr` are strictly forbidden (WC memory).
+struct DirectUpload {
+    ptr: *mut u8,
+    size: u64,
+    write_lock: Mutex<()>,
+}
+
+// SAFETY: `ptr` points into a live mapped D3D12 resource owned by the same `Shadow`,
+// and concurrent writes to the same buffer are serialized by `write_lock`.
+unsafe impl Send for DirectUpload {}
+unsafe impl Sync for DirectUpload {}
+
+impl Drop for DirectUpload {
+    fn drop(&mut self) {
+        GPU_UPLOAD_BUF_BYTES.fetch_sub(self.size, Ordering::Relaxed);
+        GPU_UPLOAD_BUF_STATS[0].fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -419,6 +448,141 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
     }
     made
+}
+
+/// Live bytes of hot buffer objects and taken buffers promoted into `D3D12_HEAP_TYPE_GPU_UPLOAD`.
+static GPU_UPLOAD_BUF_BYTES: AtomicU64 = AtomicU64::new(0);
+/// `[live_count, direct_uploads, direct_upload_bytes, cap_fallbacks, cardmem_fallbacks]`.
+static GPU_UPLOAD_BUF_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn gpu_upload_buffers_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = match std::env::var("LARP_GPU_UPLOAD_BUFFERS").ok().as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+            _ => true,
+        };
+        tracing::info!(
+            enabled = on,
+            pool_cap_mb = gpu_upload_pool_bytes() >> 20,
+            mode = "lazy-hot-promotion",
+            "GPU_UPLOAD direct buffers (LARP_GPU_UPLOAD_BUFFERS / LARP_GPU_UPLOAD_POOL_MB)"
+        );
+        on
+    })
+}
+
+fn gpu_upload_pool_bytes() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mb = std::env::var("LARP_GPU_UPLOAD_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(384);
+        mb.saturating_mul(1 << 20)
+    })
+}
+
+fn try_reserve_gpu_upload_budget(live: &AtomicU64, size: u64, cap: u64) -> bool {
+    if size == 0 || cap == 0 {
+        return false;
+    }
+    live.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        let next = cur.checked_add(size)?;
+        (next <= cap).then_some(next)
+    })
+    .is_ok()
+}
+
+/// Failure reasons for [`try_gpu_upload_buffer`] so only `cardmem::may_place`
+/// denials trigger per-shadow promotion backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GpuUploadAllocError {
+    Disabled,
+    CapExceeded,
+    CardMemDenied,
+    AllocFailed,
+}
+
+/// Allocates a `D3D12_HEAP_TYPE_GPU_UPLOAD` buffer for a lazily promoted hot buffer object
+/// or non-readback taken buffer within the hard cap (`LARP_GPU_UPLOAD_POOL_MB`), returning
+/// `Err` to gracefully stay on the original `DEFAULT + Copy Queue` path when disabled,
+/// unsupported, or over budget.
+fn try_gpu_upload_buffer(size: u64) -> Result<(ID3D12Resource, DirectUpload), GpuUploadAllocError> {
+    if !gpu_upload_buffers_enabled() {
+        return Err(GpuUploadAllocError::Disabled);
+    }
+    let cap = gpu_upload_pool_bytes();
+    if cap == 0 {
+        GPU_UPLOAD_BUF_STATS[3].fetch_add(1, Ordering::Relaxed);
+        return Err(GpuUploadAllocError::CapExceeded);
+    }
+    if !crate::cardmem::may_place(size) {
+        GPU_UPLOAD_BUF_STATS[4].fetch_add(1, Ordering::Relaxed);
+        return Err(GpuUploadAllocError::CardMemDenied);
+    }
+    if !try_reserve_gpu_upload_budget(&GPU_UPLOAD_BUF_BYTES, size, cap) {
+        GPU_UPLOAD_BUF_STATS[3].fetch_add(1, Ordering::Relaxed);
+        return Err(GpuUploadAllocError::CapExceeded);
+    }
+    let Some((buffer, ptr)) = host().and_then(|h| h.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)) else {
+        GPU_UPLOAD_BUF_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return Err(GpuUploadAllocError::AllocFailed);
+    };
+    GPU_UPLOAD_BUF_STATS[0].fetch_add(1, Ordering::Relaxed);
+    Ok((buffer, DirectUpload { ptr, size, write_lock: Mutex::new(()) }))
+}
+
+/// Streams title memory directly into write-combined `GPU_UPLOAD` VRAM without reading
+/// WC memory, followed by a store fence (`_mm_sfence`) so writes are visible before GPU use.
+fn direct_upload_write(shadow: &Shadow, du: &DirectUpload, why: Upload) {
+    let _guard = du.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let len = shadow.len as usize;
+    // SAFETY: `du.ptr` maps `du.size >= shadow.len` bytes of live `GPU_UPLOAD` VRAM.
+    // Strictly write-only; never read from `into`.
+    let into = unsafe { std::slice::from_raw_parts_mut(du.ptr, len) };
+    match &shadow.uploaded {
+        Some(object) => {
+            let sent_why = match why {
+                Upload::First => crate::bufobj::Sent::First,
+                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+            };
+            #[cfg(feature = "diagnostics")]
+            {
+                let mut beside = vec![0u8; len];
+                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                    beside.fill(0);
+                }
+                into.copy_from_slice(&beside);
+                crate::bufobj::sent(object, sent_why, &beside);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                if !crate::host::read_title(shadow.start as *const u8, into) {
+                    into.fill(0);
+                }
+                // Never pass the WC slice to external code; report byte length only.
+                crate::bufobj::sent_len(object, sent_why, shadow.len);
+            }
+        }
+        None => {
+            if !crate::host::read_title(shadow.start as *const u8, into) {
+                into.fill(0);
+            }
+            if !matches!(why, Upload::Readback) {
+                let i = why as usize * 2;
+                OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+                OWNED_UPLOADS[i + 1].fetch_add(shadow.len, Ordering::Relaxed);
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: flushes write-combining buffers to PCIe/VRAM before any GPU submission reads them.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    GPU_UPLOAD_BUF_STATS[1].fetch_add(1, Ordering::Relaxed);
+    GPU_UPLOAD_BUF_STATS[2].fetch_add(shadow.len, Ordering::Relaxed);
 }
 
 /// The copies in the card's memory whose CPU side changed since they were
@@ -1723,6 +1887,18 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+    if gpu_upload_buffers_enabled() {
+        tracing::info!(
+            "  GPU_UPLOAD direct buffers (lazy-hot): {} alive {} MB / {} MB cap; {} direct uploads ({} MB total); {} cap fallbacks, {} cardmem fallbacks",
+            GPU_UPLOAD_BUF_STATS[0].load(Ordering::Relaxed),
+            GPU_UPLOAD_BUF_BYTES.load(Ordering::Relaxed) >> 20,
+            gpu_upload_pool_bytes() >> 20,
+            GPU_UPLOAD_BUF_STATS[1].load(Ordering::Relaxed),
+            GPU_UPLOAD_BUF_STATS[2].load(Ordering::Relaxed) >> 20,
+            GPU_UPLOAD_BUF_STATS[3].load(Ordering::Relaxed),
+            GPU_UPLOAD_BUF_STATS[4].load(Ordering::Relaxed),
+        );
+    }
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -1980,6 +2156,9 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            direct_upload: None,
+            promote_backoff: std::sync::atomic::AtomicU32::new(0),
+            fed_direct: std::ptr::null_mut(),
         }
     }
 
@@ -2091,7 +2270,14 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let (buffer, heap, fed_direct) = if crate::heapfeed::gpu_upload_enabled()
+            && let Some((buffer, heap, ptr)) = host()?.gpu_upload_uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)
+        {
+            (buffer, heap, ptr)
+        } else {
+            let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+            (buffer, heap, std::ptr::null_mut())
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2099,8 +2285,55 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
+        shadow.fed_direct = fed_direct;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
+    }
+
+    /// Mapped `GPU_UPLOAD` pointer for the fed graphics heap (`LARP_HEAPFEED_GPU_UPLOAD=1`),
+    /// if active. Write-only WC memory.
+    pub(crate) fn fed_direct_ptr(&self) -> Option<*mut u8> {
+        (!self.fed_direct.is_null()).then_some(self.fed_direct)
+    }
+
+    /// Lazily promoted `GPU_UPLOAD` replacement for a hot non-readback taken buffer.
+    fn taken_copy_direct(start: u64, len: u64) -> Result<Shadow, GpuUploadAllocError> {
+        let size = len.next_multiple_of(1 << 16);
+        if crate::poolheap::buffer(start as usize, size).is_some() {
+            return Err(GpuUploadAllocError::Disabled);
+        }
+        let (buffer, du) = try_gpu_upload_buffer(size)?;
+        crate::host::name(&buffer, || format!("taken buffer {start:#x}+{len:#x}, GPU_UPLOAD"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.owned = true;
+        shadow.taken = true;
+        shadow.direct_upload = Some(du);
+        OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+        OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
+        TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        Ok(shadow)
+    }
+
+    /// Lazily promoted `GPU_UPLOAD` replacement for a hot buffer object.
+    fn uploaded_copy_direct(object: Arc<crate::bufobj::Object>) -> Result<Shadow, GpuUploadAllocError> {
+        let (start, len) = (object.start as u64, object.len as u64);
+        let size = len.next_multiple_of(1 << 16);
+        let (buffer, du) = try_gpu_upload_buffer(size)?;
+        crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, GPU_UPLOAD"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.owned = true;
+        shadow.uploaded = Some(object);
+        shadow.direct_upload = Some(du);
+        UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+        UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        Ok(shadow)
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -3676,10 +3909,116 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
     }
 }
 
+/// Number of write closes to skip before retrying lazy `GPU_UPLOAD` promotion
+/// after a `cardmem::may_place` denial.
+const PROMOTE_BACKOFF_WRITES: u32 = 256;
+
+/// Consumes one backoff tick if `backoff > 0`; returns `true` if promotion
+/// should be skipped this write.
+fn consume_promote_backoff(backoff: &std::sync::atomic::AtomicU32) -> bool {
+    backoff
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .is_ok()
+}
+
+/// Arms `backoff` only when promotion was rejected by `cardmem::may_place`.
+fn note_promote_alloc_error(backoff: &std::sync::atomic::AtomicU32, err: GpuUploadAllocError) {
+    if err == GpuUploadAllocError::CardMemDenied {
+        backoff.store(PROMOTE_BACKOFF_WRITES, Ordering::Relaxed);
+    }
+}
+
 /// A write lock on the buffer object `object` (`crate::bufobj`) closed:
 /// the whole object goes up from title memory to its copy, ordered before
 /// the next submission ([`owned_sends`]); before its first use nothing
 /// does (that use reads title memory).
+/// Lazily promotes a hot buffer object from its cold `DEFAULT` copy to a `GPU_UPLOAD`
+/// copy on its first `Upload::Written` (2nd CPU write), writing the latest bytes directly
+/// and invalidating staged descriptors before publishing. Returns `true` if promoted and uploaded.
+fn try_promote_object(object: &Arc<crate::bufobj::Object>, old: &Arc<Shadow>) -> bool {
+    if old.direct_upload.is_some() || old.readback.is_some() || !gpu_upload_buffers_enabled() {
+        return false;
+    }
+    let promoted = match Shadow::uploaded_copy_direct(object.clone()) {
+        Ok(shadow) => Arc::new(shadow),
+        Err(err) => {
+            note_promote_alloc_error(&old.promote_backoff, err);
+            return false;
+        }
+    };
+    let start = object.start as u64;
+    let mut map = buffers_mut();
+    let Some((&key, entry)) = map
+        .range_mut((start, 0)..=(start, usize::MAX))
+        .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
+    else {
+        drop(map);
+        drop(promoted);
+        return false;
+    };
+    if !entry.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, old)) {
+        drop(map);
+        drop(promoted);
+        return false;
+    }
+    if let Some(du) = &promoted.direct_upload {
+        direct_upload_write(&promoted, du, Upload::Written);
+    }
+    let end = entry.end;
+    let prev = entry.shadow.replace(promoted);
+    crate::descriptor::stage::changed(key.0, end);
+    drop(map);
+    if let Some(prev) = prev {
+        crate::host::retire(prev);
+    }
+    true
+}
+
+/// Lazily promotes a hot non-readback taken buffer from its cold `ownedslab`/`DEFAULT` copy
+/// to a `GPU_UPLOAD` copy on its first `Upload::Written`, returning `true` if promoted and uploaded.
+fn try_promote_taken(start: u64, old: &Arc<Shadow>) -> bool {
+    if old.direct_upload.is_some()
+        || old.readback.is_some()
+        || old.window
+        || !old.taken
+        || !gpu_upload_buffers_enabled()
+    {
+        return false;
+    }
+    let promoted = match Shadow::taken_copy_direct(old.start, old.len) {
+        Ok(shadow) => Arc::new(shadow),
+        Err(err) => {
+            note_promote_alloc_error(&old.promote_backoff, err);
+            return false;
+        }
+    };
+    let mut map = buffers_mut();
+    let Some((&key, entry)) = map
+        .range_mut((start, 0)..=(start, usize::MAX))
+        .find(|(_, e)| e.taken)
+    else {
+        drop(map);
+        drop(promoted);
+        return false;
+    };
+    if !entry.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, old)) {
+        drop(map);
+        drop(promoted);
+        return false;
+    }
+    if let Some(du) = &promoted.direct_upload {
+        direct_upload_write(&promoted, du, Upload::Written);
+    }
+    let end = entry.end;
+    let prev = entry.shadow.replace(promoted);
+    crate::descriptor::stage::changed(key.0, end);
+    drop(map);
+    if let Some(prev) = prev {
+        crate::host::retire(prev);
+    }
+    true
+}
+
 pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
     let start = object.start as u64;
     let shadow = {
@@ -3691,6 +4030,12 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
+            if shadow.direct_upload.is_none()
+                && !consume_promote_backoff(&shadow.promote_backoff)
+                && try_promote_object(object, &shadow)
+            {
+                return crate::bufobj::Closed::Sent;
+            }
             owned_upload(&shadow, Upload::Written);
             crate::bufobj::Closed::Sent
         }
@@ -3711,6 +4056,12 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
         .find(|e| e.taken)
         .and_then(|e| e.shadow.clone().filter(|s| s.taken));
     if let Some(shadow) = made {
+        if shadow.direct_upload.is_none()
+            && !consume_promote_backoff(&shadow.promote_backoff)
+            && try_promote_taken(start, &shadow)
+        {
+            return Some(true);
+        }
         owned_upload(&shadow, Upload::Written);
         return Some(true);
     }
@@ -3886,6 +4237,10 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if !matches!(why, Upload::Readback) && shadow.readback.is_none() && let Some(du) = &shadow.direct_upload {
+        direct_upload_write(shadow, du, why);
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -5224,5 +5579,56 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+
+    #[test]
+    fn gpu_upload_budget_enforces_hard_cap() {
+        use super::{AtomicU64, Ordering, try_reserve_gpu_upload_budget};
+        let live = AtomicU64::new(0);
+        let cap = 384 << 20;
+        assert!(!try_reserve_gpu_upload_budget(&live, 0, cap));
+        assert!(!try_reserve_gpu_upload_budget(&live, 64 << 10, 0));
+        assert!(try_reserve_gpu_upload_budget(&live, 200 << 20, cap));
+        assert_eq!(live.load(Ordering::Relaxed), 200 << 20);
+        assert!(try_reserve_gpu_upload_budget(&live, 184 << 20, cap));
+        assert_eq!(live.load(Ordering::Relaxed), 384 << 20);
+        assert!(!try_reserve_gpu_upload_budget(&live, 64 << 10, cap));
+        assert_eq!(live.load(Ordering::Relaxed), 384 << 20);
+        live.fetch_sub(184 << 20, Ordering::Relaxed);
+        assert!(try_reserve_gpu_upload_budget(&live, 184 << 20, cap));
+    }
+
+    #[test]
+    fn promote_backoff_arms_only_on_cardmem_denied_and_rearms_after_cooldown() {
+        use super::{
+            GpuUploadAllocError, Ordering, PROMOTE_BACKOFF_WRITES, consume_promote_backoff,
+            note_promote_alloc_error,
+        };
+        use std::sync::atomic::AtomicU32;
+
+        let backoff = AtomicU32::new(0);
+        assert!(!consume_promote_backoff(&backoff));
+
+        // Non-cardmem failures must not arm backoff.
+        for err in [
+            GpuUploadAllocError::Disabled,
+            GpuUploadAllocError::CapExceeded,
+            GpuUploadAllocError::AllocFailed,
+        ] {
+            note_promote_alloc_error(&backoff, err);
+            assert_eq!(backoff.load(Ordering::Relaxed), 0);
+            assert!(!consume_promote_backoff(&backoff));
+        }
+
+        // CardMemDenied arms backoff to 256 writes.
+        note_promote_alloc_error(&backoff, GpuUploadAllocError::CardMemDenied);
+        assert_eq!(backoff.load(Ordering::Relaxed), PROMOTE_BACKOFF_WRITES);
+
+        for _ in 0..PROMOTE_BACKOFF_WRITES {
+            assert!(consume_promote_backoff(&backoff));
+        }
+        // Cooldown expired: next check returns false and allows retry.
+        assert_eq!(backoff.load(Ordering::Relaxed), 0);
+        assert!(!consume_promote_backoff(&backoff));
     }
 }
